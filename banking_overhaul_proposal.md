@@ -13,7 +13,7 @@ The new banking model should:
 - Keep bank branches useful for access, exchange rates, and flavor.
 - Provide a clear, reliable `bank` command surface that avoids command conflicts such as `check balance`.
 - Preserve old command syntax as compatibility aliases where practical.
-- Leave organization banking out of scope until organizations are redesigned.
+- Leave organization banking out of scope until organizations are redesigned, then revisit it as a later organizational-feature pass.
 
 ## Current Problems
 
@@ -63,12 +63,13 @@ Travel Fund
 
 ## Database Shape
 
-Suggested tables:
+Suggested tables, all under the `ULUser` schema:
 
 ```text
 BankAccount
   id
-  character_name
+  character_id
+  character_name_snapshot
   account_name
   normalized_account_name
   home_bank
@@ -91,8 +92,10 @@ BankAccountBalance
 BankTransaction
   id
   transaction_type
+  actor_character_id
   actor_name
-  character_name
+  character_id
+  character_name_snapshot
   bank_branch
   external_reference
   memo
@@ -111,11 +114,13 @@ BankTransactionEntry
   memo
 ```
 
-`BankAccount.character_name` should refer to the character, not the player account.
+`BankAccount.character_id` is authoritative and should refer to `ULUser.characters.id`.
+Character names stored on banking records are snapshots for display, migration review, and audit readability only.
+They should not be used as the live ownership key.
 
 `BankAccountBalance` should use `(account_id, currency)` as its composite key. It should only store non-zero balances unless there is a good reason to keep zero rows.
 
-`BankTransaction` should be an append-only transaction header, and `BankTransactionEntry` should contain the signed balance changes. This supports deposits, withdrawals, transfers, exchanges, staff adjustments, promissory note creation/redemption, and migration events without losing the audit trail.
+`BankTransaction` should be an append-only transaction header, and `BankTransactionEntry` should contain the signed balance changes. This supports deposits, withdrawals, transfers, exchanges, staff adjustments, future promissory note creation/redemption, and migration events without losing the audit trail.
 
 `BankAccountBalance` is the fast current balance table. `BankTransactionEntry` is the historical source for receipts and review.
 
@@ -137,8 +142,8 @@ The overhaul should use a separate `BankingDaemon` rather than expanding `Econom
 - Currency balances.
 - Deposits, withdrawals, transfers, and exchanges.
 - Ledger transactions.
-- Promissory notes.
-- Common tender/payment handling for shops and player trades.
+- Future promissory notes.
+- Future common tender/payment handling for shops and player trades.
 
 This follows the existing daemon architecture without turning `EconomyDaemon` into the owner of all money-related behavior.
 
@@ -167,9 +172,14 @@ Initialization should happen after `EconomyDaemon`, because banking may need loa
 
 ## Account Ownership
 
-For this pass, accounts belong only to characters.
+For this pass, accounts belong only to characters and should be keyed by
+`character_id` from the beginning.
 
-Organizations are intentionally excluded because the organization system has been removed pending a future redesign. The schema can be extended later with an owner type if needed, but the first implementation should avoid building unused complexity.
+Organizations are intentionally excluded because they are largely unused right
+now and need their own future redesign. Organization banking, shared accounts,
+and organization-specific banking permissions should be treated as a
+low-priority later pass. The schema can be extended later with an owner type if
+needed, but the first implementation should avoid building unused complexity.
 
 ## Account Names
 
@@ -213,7 +223,7 @@ help
 
 Closing an account should require the account to be empty. The command should not automatically transfer or withdraw funds as part of closing.
 
-If promissory notes are tied to the issuing account's status, closing should also require that no active notes remain issued from that account.
+When promissory notes are implemented, if they are tied to the issuing account's status, closing should also require that no active notes remain issued from that account.
 
 ## Branches
 
@@ -243,7 +253,7 @@ deposit 20 koban
 deposit all
 ```
 
-`deposit all` should scan held money, carried inventory money, and money in open accessible containers. It should skip closed or inaccessible containers, ground money, and promissory notes.
+`deposit all` should scan held money, carried inventory money, and money in open accessible containers. It should skip closed or inaccessible containers, ground money, and future promissory notes.
 
 Withdrawing money should allow a currency to be specified:
 
@@ -517,27 +527,33 @@ In current UL terms, this service should be exposed as `BankingDaemon`.
 
 Suggested responsibilities:
 
-- `GetAccounts(characterName)`
-- `GetAccount(characterName, accountName)`
+- `GetAccounts(characterId)`
+- `GetAccount(characterId, accountName)`
 - `GetBalances(accountId)`
-- `OpenAccount(characterName, accountName, homeBank)`
-- `CloseAccount(characterName, accountName)`
-- `RenameAccount(characterName, oldName, newName)`
-- `Deposit(characterName, accountName, currency, amount, actorName)`
-- `Withdraw(characterName, accountName, currency, amount, actorName)`
-- `Transfer(characterName, fromAccount, toAccount, currency, amount, actorName)`
-- `Exchange(characterName, accountName, fromCurrency, toCurrency, amount, bankBranch, actorName)`
-- `GetExchangeQuote(characterName, accountName, fromCurrency, toCurrency, amount, bankBranch)`
-- `GetTransactionHistory(characterName, accountName, limit)`
+- `OpenAccount(characterId, accountName, homeBank)`
+- `CloseAccount(characterId, accountName)`
+- `RenameAccount(characterId, oldName, newName)`
+- `Deposit(characterId, accountName, currency, amount, actorName)`
+- `Withdraw(characterId, accountName, currency, amount, actorName)`
+- `Transfer(characterId, fromAccount, toAccount, currency, amount, actorName)`
+- `Exchange(characterId, accountName, fromCurrency, toCurrency, amount, bankBranch, actorName)`
+- `GetExchangeQuote(characterId, accountName, fromCurrency, toCurrency, amount, bankBranch)`
+- `GetTransactionHistory(characterId, accountName, limit)`
 - `RecordTransaction(...)`
 
 Bank rooms and commands should call this service rather than directly editing `Body.BankValue` or `ULUser.Finance`.
+Command parsing may resolve a character by name at the edge, but banking service
+and repository methods should use stable IDs internally.
 
-## Promissory Notes
+## Promissory Notes Post-V1 Design
 
-Promissory notes should be bank-issued, database-backed currency objects.
+Promissory notes should be deferred until after the first banking implementation
+is stable. The design below is retained as post-v1 direction so the base schema
+and service do not accidentally block it.
 
-The safest first version is closer to a cashier's check than a personal check:
+When implemented, promissory notes should be bank-issued, database-backed
+currency objects. The safest first note version is closer to a cashier's check
+than a personal check:
 
 - The player asks the bank to create a note for a specific amount and currency.
 - The funds are immediately removed from the source bank account.
@@ -548,7 +564,7 @@ The safest first version is closer to a cashier's check than a personal check:
 
 This avoids bounced checks and makes the note itself the bearer instrument.
 
-Promissory notes should be generic bearer instruments. They should not be payable to named characters in the initial design.
+Promissory notes should be generic bearer instruments. They should not be payable to named characters in the post-v1 initial note design.
 
 Issuing a promissory note should cost 0.1% of the note value, with a minimum fee of 1 base currency unit. The note's face value remains the requested amount; the fee is charged separately from the source account.
 
@@ -661,7 +677,8 @@ BankNote
   serial_number
   issuing_bank
   issuing_account_id
-  issuing_character_name
+  issuing_character_id
+  issuing_character_name_snapshot
   currency
   amount
   issue_fee
@@ -704,7 +721,7 @@ The helper should understand:
 - Physical `Money`.
 - Active `PromissoryNote` objects.
 
-The first implementation should not support mixed payments. A purchase or priced trade should be paid with either physical coins or one promissory note, not coins plus notes together.
+The first post-v1 tender integration pass should not support mixed payments. A purchase or priced trade should be paid with either physical coins or one promissory note, not coins plus notes together.
 
 This keeps hand-state handling simple. Mixed payments can easily require both hands to be full at the moment a purchase resolves, which creates awkward races around destroying tender, creating change, and placing the purchased item into the buyer's hands.
 
@@ -719,7 +736,7 @@ Suggested tender flow:
 5. In a single banking operation, mark spent notes spent, create any change note, and record the transaction.
 6. Only after successful verification/update should the physical objects be destroyed, moved, or replaced with change.
 
-For v1, tender selection should be intentionally conservative:
+For the first post-v1 tender integration pass, tender selection should be intentionally conservative:
 
 - If the player is paying with coins, use one held `Money` object.
 - If the player is paying with a note, use one held `PromissoryNote` object.
@@ -740,7 +757,7 @@ If command-specific syntax is not available yet, the fallback can be:
 You are holding both coins and a promissory note. Hold only the coins or note you want to spend, then try again.
 ```
 
-For first-pass shop behavior:
+For first-pass post-v1 shop behavior:
 
 - Shops accept active promissory notes of the correct currency.
 - Shops reject voided, redeemed, or mismatched-currency notes.
@@ -808,14 +825,14 @@ Existing-style flow:
 trade sword for note
 ```
 
-The banking overhaul should also add or extend priced trade syntax:
+The post-v1 trade/tender pass should also add or extend priced trade syntax:
 
 ```text
 trade <item> to <character> for <amount> <currency>
 exchange <item> to <character> for <amount> <currency>
 ```
 
-The offer should clearly show the requested price to both players and should accept payment using coins, promissory notes, or a combination if the payment helper supports it.
+The offer should clearly show the requested price to both players and should accept payment using coins, promissory notes, or a combination if the payment helper eventually supports it.
 
 Example:
 
@@ -839,7 +856,7 @@ Promissory notes should:
 - Log creation, spending, redemption, voiding, and staff adjustments as transactions.
 - Be excluded from ordinary coin stacking/splitting logic.
 - Be marked clearly if voided or already redeemed.
-- Be protected from ordinary trash/destruction commands in the first implementation.
+- Be protected from ordinary trash/destruction commands in the first note implementation.
 
 ## Migration
 
@@ -917,26 +934,30 @@ If recurring payments are needed later, they should be rebuilt as explicit sched
 
 The first-pass banking overhaul should not implement recurring payments unless there is a known active need. Legacy XML recurring payments should be treated as cleanup/migration data, not as a supported banking feature.
 
-## Out Of Scope
+## Out Of Scope For V1
 
-This proposal does not include:
+The first banking implementation does not include:
 
 - Organization bank accounts.
+- Organization banking features or permissions.
 - Shared accounts.
 - Account permissions.
 - Loans.
 - Interest.
 - Bank robbery, fraud, or lockbox mechanics.
+- Promissory notes.
+- Shop tender integration.
+- Priced player trade.
 - New recurring payment mechanics.
 - Regional access restrictions beyond exchange rates and branch flavor.
 
 These can be considered later once the base system is stable.
 
-## Recommended Implementation Steps
+## Recommended V1 Implementation Steps
 
 1. Add `bank balance` as a safe read-only command backed by current data.
 2. Fix `check balance` to route reliably or produce a useful failure message.
-3. Add the new database tables.
+3. Add the new `ULUser` banking tables using `character_id` as the authoritative owner key.
 4. Build the central banking service.
 5. Implement read-only account listing against the new tables.
 6. Write and review a migration report.
@@ -944,13 +965,24 @@ These can be considered later once the base system is stable.
 8. Switch deposits and withdrawals to the banking service.
 9. Add multiple account commands.
 10. Add multi-currency deposit, withdrawal, and exchange.
-11. Add bank-issued promissory notes as redeemable player-trade objects.
-12. Update staff accounting to use the new banking service.
-13. Deprecate direct use of `Body.BankValue`.
-14. Update help files, bank room messaging, and staff documentation.
+11. Update staff accounting to use the new banking service.
+12. Deprecate direct use of `Body.BankValue`.
+13. Update help files, bank room messaging, and staff documentation.
+
+Start implementation on a dedicated Engine branch/worktree when development
+begins. Until then, keep this as a planning proposal only.
+
+## Post-V1 Implementation Candidates
+
+1. Add bank-issued promissory notes as redeemable player-trade objects.
+2. Add shop tender integration for promissory notes.
+3. Add priced player trade and reconcile the `trade`/`exchange` command surface.
+4. Revisit organization banking after the organization system is redesigned.
 
 ## Decisions So Far
 
+- Decision: new banking tables should live under the `ULUser` schema.
+- Decision: `BankAccount.character_id` is authoritative from the first implementation. Character names are display/audit snapshots, not ownership keys.
 - Decision: every character has an implicit `Default` account, created lazily on first banking interaction.
 - Decision: read-only banking commands may be used remotely, while all value-changing or account-changing transactions require a bank branch.
 - Decision: account names are case-preserving but case-insensitive, limited to 32 characters, and restricted to letters, numbers, spaces, apostrophes, and hyphens.
@@ -962,6 +994,7 @@ These can be considered later once the base system is stable.
 - Decision: the banking schema should use a transaction header plus signed transaction entries, with `BankAccountBalance` as the fast current-balance table.
 - Decision: players should be able to review recent activity for their own bank accounts with `bank history`.
 - Decision: `bank history` is read-only and may be used remotely, with a modest default and maximum entry count.
+- Decision: organization banking is a future pass after organizations are redesigned.
 
 ## Additional Decisions
 
@@ -970,13 +1003,14 @@ These can be considered later once the base system is stable.
 - Decision: all exchanges should require confirmation before funds are moved.
 - Decision: the first implementation may use static exchange rates. Dynamic rotating rates and money-market play are later features.
 - Decision: player commands should be implemented first. Staff accounting should migrate to the same banking service afterward, once player behavior defines the service shape.
+- Decision: promissory notes, shop note tender, and priced player trade are post-v1 features.
 - Decision: promissory notes are generic bearer instruments, not named-payee checks.
 - Decision: banks charge 0.1% to issue promissory notes, with a minimum fee of 1 base currency unit.
 - Decision: promissory notes should be physical `PromissoryNote` objects, not `Money` objects.
 - Decision: promissory note XML stores lookup/display fields only; the database remains authoritative.
 - Decision: notes must be verified against the database before redemption, shop payment, or priced player trade payment.
-- Decision: promissory notes should be protected from ordinary trash/destruction commands in the first implementation.
-- Decision: v1 tender should not support mixed payments. A purchase or priced trade uses either one held `Money` object or one held `PromissoryNote`, not coins plus notes together.
+- Decision: promissory notes should be protected from ordinary trash/destruction commands in the first note implementation.
+- Decision: the first tender integration pass should not support mixed payments. A purchase or priced trade uses either one held `Money` object or one held `PromissoryNote`, not coins plus notes together.
 - Decision: ambiguous tender should stop the purchase/trade before money is touched and ask whether the player wants to pay with coins or a note.
 - Decision: shops and automated purchase systems should accept promissory notes as valid tender.
 - Decision: shop change should be returned as another promissory note when the change is 100 base currency units or more, otherwise as coins.
